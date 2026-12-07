@@ -1,35 +1,11 @@
 import { registerApiRoute } from "@mastra/core/server";
 import { halamanChat } from "./chat-page";
-import { masihDalamKuota } from "../guardrails";
+import { masihDalamKuota, adaRahasia, mencurigakan, maskNoHp, PESAN_DITOLAK, PESAN_JANGAN_BAGIKAN_RAHASIA } from "../guardrails";
+import { agenCs, jawabanSchema, type Jawaban } from "../agents/agen-cs";
 
-// runId dari Mastra berbentuk UUID; tolak apa pun selain itu
-const POLA_RUN_ID = /^[0-9a-f-]{36}$/i;
-
-type Respons = { balasan: string; selesai: boolean; runId?: string };
 type Pesan = { peran: "nasabah" | "cs"; teks: string };
 
-// Ubah hasil workflow menjadi balasan untuk halaman chat
-function keBalasan(hasil: any): Respons {
-  if (hasil?.status === "suspended") {
-    const payload = hasil.steps?.bukaBlokir?.suspendPayload ?? {};
-    let balasan: string =
-      payload.pesan ?? "Kode OTP sudah dikirim ke nomor terdaftar. Masukkan kode tersebut untuk melanjutkan.";
-    if (payload.demoOtp) {
-      balasan += `\n\n[MODE DEMO] Kode OTP: ${payload.demoOtp}\nDi aplikasi sungguhan, kode ini dikirim lewat SMS dan tidak ditampilkan di sini.`;
-    }
-    return { balasan, selesai: false };
-  }
-  if (hasil?.status === "success") {
-    return {
-      balasan: hasil.result?.balasan ?? "Permintaan Anda sudah diproses.",
-      selesai: Boolean(hasil.result?.selesai),
-    };
-  }
-  // failed: termasuk input yang ditolak schema
-  return { balasan: "Maaf, pesan tidak dapat diproses. Silakan coba lagi.", selesai: false };
-}
-
-// Ambil riwayat dari halaman chat, buang yang bentuknya tidak sesuai
+// Ambil riwayat dari halaman chat, buang yang bentuknya tidak sesuai atau berisi data rahasia/injeksi
 function bersihkanRiwayat(mentah: unknown): Pesan[] {
   if (!Array.isArray(mentah)) return [];
   return mentah
@@ -37,9 +13,21 @@ function bersihkanRiwayat(mentah: unknown): Pesan[] {
       (m): m is Pesan =>
         !!m && (m.peran === "nasabah" || m.peran === "cs") && typeof m.teks === "string",
     )
-    .slice(-10)
-    .map((m) => ({ peran: m.peran, teks: m.teks.slice(0, 500) }));
+    .filter((m) => !adaRahasia(m.teks) && !mencurigakan(m.teks))
+    .slice(-20)
+    .map((m) => ({ peran: m.peran, teks: m.teks.slice(0, 1000) }));
 }
+
+// Tombol Ya/Tidak muncul kalau agent menutup balasan dengan pertanyaan ya/tidak
+function tombolDariBalasan(teks: string): string[] {
+  return /\(ya\s*\/\s*tidak\)\s*\??\s*$/i.test(teks) ? ["Ya", "Tidak"] : [];
+}
+
+// Guardrail output: nomor HP utuh yang lolos ke balasan tetap disamarkan
+const samarkan = (j: Jawaban): Jawaban => ({
+  ...j,
+  balasan: j.balasan.replace(/(?:\+62|62|0)8\d{8,12}/g, (m) => maskNoHp(m)),
+});
 
 export const chatRoutes = [
   // Halaman chat: buka /chat
@@ -52,58 +40,61 @@ export const chatRoutes = [
   registerApiRoute("/chat/kirim", {
     method: "POST",
     handler: async (c) => {
-      let body: { pesan?: unknown; runId?: unknown; riwayat?: unknown };
+      let body: { pesan?: unknown; riwayat?: unknown };
       try {
         body = await c.req.json();
       } catch {
-        return c.json({ balasan: "Format permintaan tidak valid.", selesai: false }, 400);
+        return c.json({ balasan: "Format permintaan tidak valid.", pilihan: [] }, 400);
       }
 
       const pesan = typeof body.pesan === "string" ? body.pesan.trim() : "";
-      const runId =
-        typeof body.runId === "string" && POLA_RUN_ID.test(body.runId) ? body.runId : undefined;
-
-      if (!pesan) return c.json({ balasan: "Pesan kosong.", selesai: false }, 400);
+      if (!pesan) return c.json({ balasan: "Pesan kosong.", pilihan: [] }, 400);
       if (pesan.length > 500) {
-        return c.json({ balasan: "Pesan terlalu panjang (maksimal 500 karakter).", selesai: false }, 400);
+        return c.json({ balasan: "Pesan terlalu panjang (maksimal 500 karakter).", pilihan: [] }, 400);
       }
+
+      // Guardrail input: tidak diteruskan ke LLM sama sekali
+      if (adaRahasia(pesan)) return c.json({ balasan: PESAN_JANGAN_BAGIKAN_RAHASIA, pilihan: [] });
+      if (mencurigakan(pesan)) return c.json({ balasan: PESAN_DITOLAK, pilihan: [] });
 
       try {
         // Batas pesan per pengunjung, supaya link publik tidak dipakai menghabiskan kuota
         const ip = c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "lokal";
         if (!(await masihDalamKuota(`ip:${ip}`))) {
           return c.json(
-            { balasan: "Terlalu banyak pesan dalam waktu singkat. Silakan coba lagi beberapa menit lagi.", selesai: false },
+            { balasan: "Terlalu banyak pesan dalam waktu singkat. Silakan coba lagi beberapa menit lagi.", pilihan: [] },
             429,
           );
         }
 
-        const workflow = c.get("mastra").getWorkflow("csWorkflow");
+        // Riwayat tab ini + pesan terbaru, dalam format pesan untuk agent
+        const pesanAgent = [
+          ...bersihkanRiwayat(body.riwayat).map((m) =>
+            m.peran === "nasabah"
+              ? { role: "user" as const, content: m.teks }
+              : { role: "assistant" as const, content: m.teks },
+          ),
+          { role: "user" as const, content: pesan },
+        ];
 
-        // Ada run yang sedang menunggu OTP: pesan ini dianggap sebagai kode OTP
-        if (runId) {
-          if (pesan.toLowerCase() === "batal") {
-            return c.json({ balasan: "Permintaan buka blokir dibatalkan.", selesai: true });
-          }
-          const otp = pesan.replace(/\D/g, "");
-          if (otp.length !== 6) {
-            return c.json({ balasan: 'Masukkan 6 digit kode OTP, atau ketik "batal".', selesai: false, runId });
-          }
-          const run = await workflow.createRun({ runId });
-          const hasil = await run.resume({ step: "bukaBlokir", resumeData: { otp } });
-          return c.json(keBalasan(hasil));
+        // Satu panggilan agent: model boleh memanggil tools beberapa kali, lalu membalas dengan teks
+        const hasil = await agenCs.generate(pesanAgent, { maxSteps: 6 });
+        const teks = (hasil.text ?? "").trim();
+        if (!teks) {
+          // Biasanya karena model berhenti di tengah pemanggilan tool atau error dari Gemini
+          console.warn("[chat] balasan agent kosong:", { finishReason: hasil.finishReason, error: hasil.error });
         }
 
-        // Pesan baru: jalankan workflow dengan riwayat percakapan tab ini
-        const run = await workflow.createRun();
-        const hasil = await run.start({ inputData: { pesan, riwayat: bersihkanRiwayat(body.riwayat) } });
-        const respons = keBalasan(hasil);
-        if (hasil.status === "suspended") respons.runId = run.runId;
-        return c.json(respons);
+        // Bentuk jawaban akhir divalidasi Zod sebelum dikirim ke halaman chat
+        const jawaban = jawabanSchema.parse({
+          balasan: teks || "Maaf, saya belum menangkap maksud Anda. Bisa diceritakan lagi kendalanya?",
+          pilihan: tombolDariBalasan(teks),
+        });
+        return c.json(samarkan(jawaban));
       } catch (err) {
         // Detail error hanya di log server, nasabah cukup dapat pesan umum
         console.error("[chat] gagal memproses pesan:", err);
-        return c.json({ balasan: "Maaf, sedang ada kendala. Silakan coba lagi sebentar lagi.", selesai: false }, 500);
+        return c.json({ balasan: "Maaf, sedang ada kendala. Silakan coba lagi sebentar lagi.", pilihan: [] }, 500);
       }
     },
   }),

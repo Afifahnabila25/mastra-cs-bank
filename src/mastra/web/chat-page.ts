@@ -98,19 +98,6 @@ export const halamanChat = /* html */ `<!DOCTYPE html>
   .mengetik span:nth-child(3) { animation-delay: .3s; }
   @keyframes naik { 0%, 60%, 100% { transform: translateY(0); opacity: .5; } 30% { transform: translateY(-4px); opacity: 1; } }
 
-  #banner-otp {
-    display: none;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    background: var(--amber-bg);
-    border-top: 1px solid #f1dfb8;
-    color: var(--amber);
-    font-size: 13px;
-    padding: 8px 14px;
-  }
-  #banner-otp.aktif { display: flex; }
-  #banner-otp button { border: 0; background: none; color: var(--amber); font: inherit; font-weight: 600; cursor: pointer; text-decoration: underline; }
 
   form {
     display: flex;
@@ -150,11 +137,6 @@ export const halamanChat = /* html */ `<!DOCTYPE html>
 
   <div id="pesan-list" aria-live="polite"></div>
 
-  <div id="banner-otp">
-    <span>Menunggu kode OTP dari SMS</span>
-    <button type="button" id="batal">Batal</button>
-  </div>
-
   <form id="form">
     <textarea id="input" rows="1" maxlength="500" placeholder="Tulis pesan..." autocomplete="off"></textarea>
     <button id="kirim" type="submit">Kirim</button>
@@ -167,16 +149,13 @@ export const halamanChat = /* html */ `<!DOCTYPE html>
   var form = document.getElementById("form");
   var input = document.getElementById("input");
   var tombolKirim = document.getElementById("kirim");
-  var banner = document.getElementById("banner-otp");
-  var runId = null; // terisi kalau workflow sedang menunggu OTP
-  var riwayat = []; // isi chat di tab ini
-  var awalKonteks = 0; // riwayat yang dikirim ke server dimulai dari sini (reset setiap permintaan selesai)
+  var riwayat = []; // isi chat di tab ini, dikirim ke server supaya agent ingat percakapan
 
   // Session per tab: disimpan di sessionStorage, bertahan saat refresh,
   // hilang saat tab ditutup. Tab lain punya session sendiri.
   var KUNCI = "cs-chat-session";
   function simpanSession() {
-    try { sessionStorage.setItem(KUNCI, JSON.stringify({ riwayat: riwayat, runId: runId, awalKonteks: awalKonteks })); } catch (e) {}
+    try { sessionStorage.setItem(KUNCI, JSON.stringify({ riwayat: riwayat })); } catch (e) {}
   }
   function bacaSession() {
     try { return JSON.parse(sessionStorage.getItem(KUNCI) || "null"); } catch (e) { return null; }
@@ -200,10 +179,10 @@ export const halamanChat = /* html */ `<!DOCTYPE html>
     list.scrollTop = list.scrollHeight;
   }
 
-  function tampil(siapa, teks) {
+  function tampil(siapa, teks, pilihan) {
     var jam = jamSekarang();
     gambarBubble(siapa, teks, jam);
-    riwayat.push({ siapa: siapa, teks: teks, jam: jam });
+    riwayat.push({ siapa: siapa, teks: teks, jam: jam, pilihan: pilihan || [] });
     simpanSession();
   }
 
@@ -221,21 +200,39 @@ export const halamanChat = /* html */ `<!DOCTYPE html>
     if (b) b.remove();
   }
 
-  function modeOtp(aktif) {
-    banner.classList.toggle("aktif", aktif);
-    input.placeholder = aktif ? "Masukkan 6 digit kode OTP" : "Tulis pesan...";
-    input.inputMode = aktif ? "numeric" : "text";
+  // Tombol jawaban cepat dari agent (misalnya Ya / Tidak). Hilang setelah nasabah membalas.
+  function hapusPilihan() {
+    var lama = document.getElementById("pilihan-agent");
+    if (lama) lama.remove();
   }
-
-  // Riwayat sejak permintaan terakhir selesai, tanpa pesan yang sedang dikirim.
-  // Dipakai server supaya bot ingat data yang sudah disebut (follow-up).
-  function konteksPercakapan() {
-    return riwayat.slice(awalKonteks, -1).slice(-10).map(function (m) {
-      return { peran: m.siapa === "user" ? "nasabah" : "cs", teks: m.teks };
+  function gambarChips(daftar, id) {
+    if (!daftar || !daftar.length) return;
+    var wadah = document.createElement("div");
+    wadah.className = "chips";
+    if (id) wadah.id = id;
+    daftar.forEach(function (p) {
+      var label = typeof p === "string" ? p : p[0];
+      var teks = typeof p === "string" ? p : p[1];
+      var c = document.createElement("button");
+      c.type = "button";
+      c.className = "chip";
+      c.textContent = label;
+      c.addEventListener("click", function () {
+        if (tombolKirim.disabled) return;
+        kirim(teks);
+      });
+      wadah.appendChild(c);
     });
+    list.appendChild(wadah);
+    list.scrollTop = list.scrollHeight;
   }
 
   function kirim(teks) {
+    hapusPilihan();
+    // Riwayat sebelum pesan ini, maksimal 20 pesan terakhir
+    var konteks = riwayat.slice(-20).map(function (m) {
+      return { peran: m.siapa === "user" ? "nasabah" : "cs", teks: m.teks };
+    });
     tampil("user", teks);
     tampilMengetik();
     tombolKirim.disabled = true;
@@ -243,17 +240,13 @@ export const halamanChat = /* html */ `<!DOCTYPE html>
     fetch("/chat/kirim", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pesan: teks, runId: runId, riwayat: konteksPercakapan() })
+      body: JSON.stringify({ pesan: teks, riwayat: konteks })
     })
       .then(function (r) { return r.json(); })
       .then(function (data) {
-        runId = data.runId || null;
         hapusMengetik();
-        tampil("bot", data.balasan);
-        // Permintaan sudah tuntas: pesan berikutnya dianggap percakapan baru
-        if (data.selesai) awalKonteks = riwayat.length;
-        simpanSession();
-        modeOtp(Boolean(runId));
+        tampil("bot", data.balasan, data.pilihan);
+        gambarChips(data.pilihan, "pilihan-agent");
       })
       .catch(function () {
         hapusMengetik();
@@ -287,55 +280,34 @@ export const halamanChat = /* html */ `<!DOCTYPE html>
     input.style.height = Math.min(input.scrollHeight, 120) + "px";
   });
 
-  document.getElementById("batal").addEventListener("click", function () {
-    runId = null;
-    modeOtp(false);
-    tampil("bot", "Permintaan buka blokir dibatalkan. Ada lagi yang bisa kami bantu?");
-    awalKonteks = riwayat.length;
-    simpanSession();
-  });
-
   document.getElementById("chat-baru").addEventListener("click", function () {
     try { sessionStorage.removeItem(KUNCI); } catch (e) {}
     location.reload();
   });
 
+  // Pilihan cepat di awal chat: langsung terkirim, lalu agent menanyakan data yang kurang
   var pintas = [
-    ["Laporkan masalah", "Saya ingin melaporkan masalah. Nama: , No HP: , Masalah: "],
-    ["Buka rekening", "Saya ingin membuka rekening baru. Nama: , No HP: "],
-    ["Buka blokir", "Saya ingin membuka blokir akun. Nama: , No HP: "]
+    ["Gagal transfer", "Saya tidak bisa transfer"],
+    ["Saldo terpotong", "Saldo saya terpotong tapi transaksinya gagal"],
+    ["Tidak bisa login", "Saya tidak bisa login ke mobile banking"],
+    ["Transaksi mencurigakan", "Ada transaksi di rekening saya yang tidak saya lakukan"],
+    ["Buka rekening", "Saya ingin membuka rekening baru"],
+    ["Buka blokir", "Saya ingin membuka blokir akun"]
   ];
-  function gambarPintas() {
-    var wadah = document.createElement("div");
-    wadah.className = "chips";
-    pintas.forEach(function (p) {
-      var c = document.createElement("button");
-      c.type = "button";
-      c.className = "chip";
-      c.textContent = p[0];
-      c.addEventListener("click", function () {
-        input.value = p[1];
-        input.focus();
-      });
-      wadah.appendChild(c);
-    });
-    list.appendChild(wadah);
-  }
 
   // Lanjutkan session tab ini kalau ada, kalau tidak mulai dari pesan pembuka
   var tersimpan = bacaSession();
   if (tersimpan && tersimpan.riwayat && tersimpan.riwayat.length) {
     riwayat = tersimpan.riwayat;
-    runId = tersimpan.runId || null;
-    awalKonteks = tersimpan.awalKonteks || 0;
     riwayat.forEach(function (m, i) {
       gambarBubble(m.siapa, m.teks, m.jam);
-      if (i === 0) gambarPintas();
+      if (i === 0) gambarChips(pintas);
     });
-    modeOtp(Boolean(runId));
+    var akhir = riwayat[riwayat.length - 1];
+    if (akhir && akhir.siapa === "bot") gambarChips(akhir.pilihan, "pilihan-agent");
   } else {
-    tampil("bot", "Halo, selamat datang. Saya bisa membantu Anda untuk melaporkan masalah, membuka rekening baru, atau membuka blokir akun. Silakan tulis kebutuhan Anda beserta nama lengkap dan nomor HP.");
-    gambarPintas();
+    tampil("bot", "Halo, selamat datang. Saya bisa membantu kendala seperti gagal transfer, saldo terpotong, tidak bisa login, atau transaksi mencurigakan, juga membuka rekening baru dan membuka blokir akun. Ceritakan saja kendala Anda, atau pilih salah satu di bawah.");
+    gambarChips(pintas);
   }
 </script>
 </body>

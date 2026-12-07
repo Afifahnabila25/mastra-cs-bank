@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { createHash, randomInt, timingSafeEqual } from "node:crypto";
+import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { db } from "./storage/db";
 
 // ---------- Pesan balasan (seragam, supaya tidak membocorkan alasan gagal) ----------
@@ -22,8 +22,8 @@ export const pesanSchema = z
 
 // Riwayat percakapan dalam satu session tab, dipakai agar agent bisa follow-up
 export const riwayatSchema = z
-  .array(z.object({ peran: z.enum(["nasabah", "cs"]), teks: z.string().max(500) }))
-  .max(10);
+  .array(z.object({ peran: z.enum(["nasabah", "cs"]), teks: z.string().max(1000) }))
+  .max(20);
 export type Riwayat = z.infer<typeof riwayatSchema>;
 
 export function normalisasiNoHp(noHp: string): string {
@@ -112,42 +112,26 @@ export async function masihDalamKuota(kunci: string): Promise<boolean> {
   return jumlah <= BATAS_PESAN;
 }
 
-// ---------- OTP (simulasi SMS ke nomor terdaftar) ----------
+// ---------- Nama ibu kandung (data verifikasi) ----------
 
-// Disimpan di database dalam bentuk hash, BUKAN di data suspend workflow,
-// karena data suspend ikut tersimpan di snapshot run.
-const OTP_BERLAKU_MS = 5 * 60 * 1000;
-const hashOtp = (noHp: string, kode: string) =>
-  createHash("sha256").update(`${noHp}:${kode}`).digest("hex");
-
-export function kodeAcak(): string {
-  return randomInt(0, 1_000_000).toString().padStart(6, "0");
+// Disimpan sebagai hash scrypt + salt acak, jadi isi database yang bocor
+// tidak langsung memperlihatkan nama ibu kandung nasabah.
+export function rapikanNamaIbu(nama: string): string {
+  return nama.toLowerCase().replace(/[^a-z\s]/g, " ").replace(/\s+/g, " ").trim();
 }
 
-export async function buatOtp(noHp: string): Promise<string> {
-  const hp = normalisasiNoHp(noHp);
-  const kode = kodeAcak();
-  await (await db()).execute({
-    sql: `INSERT INTO cs_otp (no_hp, kode_hash, kedaluwarsa) VALUES (?, ?, ?)
-          ON CONFLICT(no_hp) DO UPDATE SET kode_hash = excluded.kode_hash, kedaluwarsa = excluded.kedaluwarsa`,
-    args: [hp, hashOtp(hp, kode), Date.now() + OTP_BERLAKU_MS],
-  });
-  return kode;
+export function hashIbuKandung(nama: string): string {
+  const salt = randomBytes(16);
+  const hash = scryptSync(rapikanNamaIbu(nama), salt, 32);
+  return `${salt.toString("hex")}:${hash.toString("hex")}`;
 }
 
-// Sekali pakai: OTP langsung dihapus setelah dicek, cocok atau tidak.
-export async function cekOtp(noHp: string, kode: string): Promise<boolean> {
-  const hp = normalisasiNoHp(noHp);
-  const klien = await db();
-  const hasil = await klien.execute({
-    sql: "DELETE FROM cs_otp WHERE no_hp = ? RETURNING kode_hash, kedaluwarsa",
-    args: [hp],
-  });
-  const baris = hasil.rows[0];
-  if (!baris || Date.now() > Number(baris.kedaluwarsa)) return false;
-  const a = Buffer.from(String(baris.kode_hash), "hex");
-  const b = Buffer.from(hashOtp(hp, kode), "hex");
-  return a.length === b.length && timingSafeEqual(a, b);
+export function cocokIbuKandung(nama: string, tersimpan: string | null | undefined): boolean {
+  const [saltHex, hashHex] = (tersimpan ?? "").split(":");
+  if (!saltHex || !hashHex) return false;
+  const dicoba = scryptSync(rapikanNamaIbu(nama), Buffer.from(saltHex, "hex"), 32);
+  const asli = Buffer.from(hashHex, "hex");
+  return asli.length === dicoba.length && timingSafeEqual(asli, dicoba);
 }
 
 // ---------- Masking untuk balasan ----------
