@@ -11,7 +11,8 @@ const SKEMA = [
      nama TEXT NOT NULL,
      no_hp TEXT NOT NULL UNIQUE,
      status TEXT NOT NULL,
-     dibuat_pada TEXT NOT NULL
+     dibuat_pada TEXT NOT NULL,
+     ibu_kandung_hash TEXT
    )`,
   `CREATE TABLE IF NOT EXISTS cs_issue (
      id_tiket TEXT PRIMARY KEY,
@@ -29,12 +30,6 @@ const SKEMA = [
      alasan TEXT NOT NULL,
      status_proses TEXT NOT NULL,
      waktu TEXT NOT NULL
-   )`,
-  // OTP disimpan dalam bentuk hash, satu OTP aktif per nomor HP
-  `CREATE TABLE IF NOT EXISTS cs_otp (
-     no_hp TEXT PRIMARY KEY,
-     kode_hash TEXT NOT NULL,
-     kedaluwarsa INTEGER NOT NULL
    )`,
   // Hitungan gagal verifikasi per nomor HP
   `CREATE TABLE IF NOT EXISTS cs_gagal (
@@ -58,6 +53,12 @@ export function db(): Promise<Client> {
     siap = (async () => {
       const client = createClient({ url: DB_URL, authToken: DB_TOKEN });
       await client.batch(SKEMA, "write");
+      // Database lama (sebelum ada verifikasi ibu kandung) belum punya kolom ini
+      try {
+        await client.execute("ALTER TABLE cs_akun ADD COLUMN ibu_kandung_hash TEXT");
+      } catch {
+        // kolom sudah ada
+      }
       return client;
     })().catch((err) => {
       siap = undefined; // supaya permintaan berikutnya mencoba lagi

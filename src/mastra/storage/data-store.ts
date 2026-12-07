@@ -10,6 +10,7 @@ export type Akun = {
   no_hp: string;
   status: string;
   dibuat_pada: string;
+  ibu_kandung_hash: string | null;
 };
 
 export function buatId(prefix: string): string {
@@ -21,7 +22,7 @@ const sekarang = () => new Date().toISOString();
 
 export async function cariAkunByHp(noHp: string): Promise<Akun | undefined> {
   const hasil = await (await db()).execute({
-    sql: "SELECT id_akun, nama, no_hp, status, dibuat_pada FROM cs_akun WHERE no_hp = ?",
+    sql: "SELECT id_akun, nama, no_hp, status, dibuat_pada, ibu_kandung_hash FROM cs_akun WHERE no_hp = ?",
     args: [noHp],
   });
   const baris = hasil.rows[0];
@@ -32,16 +33,17 @@ export async function cariAkunByHp(noHp: string): Promise<Akun | undefined> {
     no_hp: String(baris.no_hp),
     status: String(baris.status),
     dibuat_pada: String(baris.dibuat_pada),
+    ibu_kandung_hash: baris.ibu_kandung_hash == null ? null : String(baris.ibu_kandung_hash),
   };
 }
 
 // Mengembalikan id akun baru, atau null kalau nomor HP sudah terdaftar
-export async function tambahAkun(nama: string, noHp: string): Promise<string | null> {
+export async function tambahAkun(nama: string, noHp: string, ibuKandungHash: string): Promise<string | null> {
   const id = buatId("AKN");
   const hasil = await (await db()).execute({
-    sql: `INSERT INTO cs_akun (id_akun, nama, no_hp, status, dibuat_pada)
-          VALUES (?, ?, ?, 'aktif', ?) ON CONFLICT(no_hp) DO NOTHING`,
-    args: [id, nama, noHp, sekarang()],
+    sql: `INSERT INTO cs_akun (id_akun, nama, no_hp, status, dibuat_pada, ibu_kandung_hash)
+          VALUES (?, ?, ?, 'aktif', ?, ?) ON CONFLICT(no_hp) DO NOTHING`,
+    args: [id, nama, noHp, sekarang(), ibuKandungHash],
   });
   return hasil.rowsAffected === 1 ? id : null;
 }
